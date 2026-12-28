@@ -1,8 +1,12 @@
+import struct
+from unittest.mock import AsyncMock
+
 import pytest
 
-from pycync import CyncHome, CyncDevice, CyncRoom
+from pycync import CyncHome, CyncDevice, CyncLight, CyncRoom
 from pycync.devices import device_storage
 from pycync.devices.device_types import DeviceType
+from pycync.tcp import packet_parser
 from pycync.tcp.command_client import CommandClient
 from pycync.tcp.packet import MessageType, ParsedMessage, PipeCommandCode
 from pycync.user import User
@@ -80,3 +84,54 @@ async def test_device_reported_offline_in_page_stays_offline(client, homes):
     # back online. Trusting the per-device flag keeps it offline for the listener.
     assert home_1_device_1.is_online is False
     assert received == [{home_1_device_1.unique_id: home_1_device_1}]
+
+
+@pytest.fixture
+def status_lights(monkeypatch):
+    monkeypatch.setattr(device_storage, "_user_homes", {})
+    # The same mesh ID can occur in two different homes.
+    lights = [CyncLight(True, True, device_id, 2, home_id, "Light", 155, DeviceType.LIGHT,
+                        f"{device_id:012X}", "ID1", "Code")
+              for device_id, home_id in [(12, 1234), (34, 2345)]]
+    device_storage.set_user_homes(COMMAND_CLIENT_USER_ID, [
+        CyncHome(light.name, light.parent_home_id, [], [light]) for light in lights
+    ])
+    return lights
+
+
+def _status_page(light, online):
+    # Six-byte page header and one 24-byte record with the online flag at byte 3.
+    data = bytearray(struct.pack("<HHHHxB20x", 15, 0, 1, light.isolated_mesh_id, online))
+    devices = device_storage.get_associated_home_devices(COMMAND_CLIENT_USER_ID, light.device_id)
+    updates = packet_parser._parse_device_status_pages_command(data, devices)
+    return ParsedMessage(MessageType.PIPE.value, True, light.device_id, updates, 3,
+                         PipeCommandCode.QUERY_DEVICE_STATUS_PAGES.value)
+
+
+@pytest.mark.asyncio
+async def test_status_page_offline_then_online_reaches_listener(client, status_lights):
+    light, _ = status_lights
+    states = []
+    # Snapshot the flag because both pages update the same object.
+    device_storage.set_user_device_callback(
+        COMMAND_CLIENT_USER_ID, lambda updates: states.append(updates[light.unique_id].is_online)
+    )
+
+    await client.on_message_received(_status_page(light, False))
+    await client.on_message_received(_status_page(light, True))
+
+    assert states == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_only_one_home_answers_repeated_polls(client, status_lights):
+    answering, silent = status_lights
+    client._tcp_manager = AsyncMock()
+    client._device_statuses_updated = True
+
+    for _ in range(2):
+        await client.update_mesh_devices()
+        assert client._tcp_manager.update_mesh_devices.await_args.args[0] == [answering, silent]
+        await client.on_message_received(_status_page(answering, False))
+        assert answering.is_online is False
+        assert silent.is_online is True
