@@ -1,11 +1,16 @@
+import struct
+
 import pytest
 
 from pycync import CyncLight
+from pycync.devices import device_storage
 from pycync.devices.device_types import DeviceType
 from pycync.devices.devices import CyncPlug
 from pycync.devices.groups import CyncHome
 from pycync.tcp import packet_parser
-from pycync.tcp.packet import MessageType, PipeCommandCode
+from pycync.tcp.command_client import CommandClient
+from pycync.tcp.packet import MessageType, ParsedMessage, PipeCommandCode
+from pycync.user import User
 from tests import TEST_USER_ID
 
 TEST_HOME = CyncHome("test_home", 5432, [], [])
@@ -188,3 +193,29 @@ def test_incorrect_length():
     pipe_response = bytearray.fromhex("430000001c0000092901010606001007014cfef8383001141e000000000000")
     with pytest.raises(ValueError, match='Provided packet length did not match actual packet length. Expected: 28, got: 26'):
         packet_parser.parse_packet(pipe_response, TEST_USER_ID)
+
+
+@pytest.mark.asyncio
+async def test_listener_sees_offline_light_recover_after_unknown_mesh_id(monkeypatch):
+    monkeypatch.setattr(device_storage, "_user_homes", {})
+    client = CommandClient(User("access", "refresh", "authorize", TEST_USER_ID, 0))
+    light = CyncLight(False, False, 1234, 2, 5432, "Light", 155, DeviceType.LIGHT,
+                      "123456ABCDEF", "ID1", "Code")
+    device_storage.set_user_homes(TEST_USER_ID, [CyncHome("Home", 5432, [], [light])])
+    received = []
+    device_storage.set_user_device_callback(TEST_USER_ID, received.append)
+
+    # Two 24-byte records. Only the second belongs to this home and reports online.
+    page = bytearray(struct.pack("<HHH", 15, 0, 2))
+    page.extend(struct.pack("<HxB20x", 99, 0))
+    page.extend(struct.pack("<HxB20x", light.isolated_mesh_id, 1))
+
+    updates = packet_parser._parse_device_status_pages_command(page, [light])
+
+    assert light.is_online is True
+    message = ParsedMessage(MessageType.PIPE.value, True, light.device_id, updates, 3,
+                            PipeCommandCode.QUERY_DEVICE_STATUS_PAGES.value)
+    await client.on_message_received(message)
+
+    assert received == [{light.unique_id: light}]
+    assert light.is_online is True
